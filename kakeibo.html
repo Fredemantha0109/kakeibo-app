@@ -916,6 +916,12 @@
 
   <!-- 家族カード（締め月ごとの利用額。表示のみ） -->
   <div id="page-family" class="page">
+    <div class="card" style="margin-bottom:16px;">
+      <div class="card-title">🍽 家族の外食</div>
+      <div id="familyDiningContent">
+        <div class="loading"><div class="spinner"></div>読み込み中...</div>
+      </div>
+    </div>
     <div class="card">
       <div class="card-title">家族カードの利用額</div>
       <div id="familyContent">
@@ -1213,7 +1219,8 @@ async function loadAll() {
         order: p.properties['表示順']?.number || 99
       }))
       .sort((a, b) => a.order - b.order);
-    owners = [...new Set(accounts.map(a => a.owner).filter(Boolean))];
+    // 外食集計の口座はオーナー別の集計・入力に出さないので、オーナーの一覧にも入れない
+    owners = [...new Set(accounts.filter(a => !isDiningAccount(a)).map(a => a.owner).filter(Boolean))];
 
     // 目標金額
     const targetPage = sets.find(p => p.properties['名前']?.title?.[0]?.plain_text === 'target_amount');
@@ -1358,9 +1365,17 @@ function familyBreakdownLabel(name) {
   return name.startsWith(`${FAMILY_BREAKDOWN_TYPE}_`) ? name.slice(FAMILY_BREAKDOWN_TYPE.length + 1) : name;
 }
 
+// 外食の集計。期（前月22日〜当月21日の利用分）ごとに、月次残高DBへ「年月=期の終わりの月」で記録する。
+// 支出の記録なので、家族カードと同じく総資産・内訳・グラフ・月次入力のすべてから除外する。
+// 画面に出すのは家族カードタブの「家族の外食」（下の口座名1つ）だけ。同じ種別の他の口座は有効でも表示しない。
+const DINING_TYPE = '外食集計';
+function isDiningAccount(acc) { return typeLabel(acc) === DINING_TYPE; }
+function isDiningRecordName(name) { return name.startsWith(`${DINING_TYPE}_`); }
+const FAMILY_DINING_ACCOUNT_NAME = `${DINING_TYPE}_家族_外食`;
+
 // 月次入力・過去一括入力に出さない種別（それぞれ専用タブで扱う）
 function isMonthlyInputAccount(acc) {
-  return !isFixedCostAccount(acc) && !isFamilyCardAccount(acc) && !isFamilyBreakdownAccount(acc);
+  return !isFixedCostAccount(acc) && !isFamilyCardAccount(acc) && !isFamilyBreakdownAccount(acc) && !isDiningAccount(acc);
 }
 
 // 負債（住宅ローン・自動車ローンなど）。残高はマイナスで記録する。
@@ -1374,11 +1389,11 @@ function isNegativeInputAccount(acc) { return isCofAccount(acc) || isLiabilityAc
 
 // 総資産・オーナー別内訳・資産種別内訳・総資産推移グラフから除外する種別。
 // 見込COF/CIFは「総資産に織り込む」ものなので除外しない。固定費と負債がここに入る。
-const EXCLUDED_TOTAL_TYPES = [FIXED_COST_TYPE, LIABILITY_TYPE, FAMILY_CARD_TYPE, FAMILY_BREAKDOWN_TYPE];
+const EXCLUDED_TOTAL_TYPES = [FIXED_COST_TYPE, LIABILITY_TYPE, FAMILY_CARD_TYPE, FAMILY_BREAKDOWN_TYPE, DINING_TYPE];
 function isCountedInTotal(acc) { return !EXCLUDED_TOTAL_TYPES.includes(typeLabel(acc)); }
 
 // 資産種別の推移グラフから除外する種別（見込COF/CIFはカード集計には含める）
-const EXCLUDED_TREND_TYPES = [COF_TYPE, CIF_TYPE, FIXED_COST_TYPE, LIABILITY_TYPE, FAMILY_CARD_TYPE, FAMILY_BREAKDOWN_TYPE];
+const EXCLUDED_TREND_TYPES = [COF_TYPE, CIF_TYPE, FIXED_COST_TYPE, LIABILITY_TYPE, FAMILY_CARD_TYPE, FAMILY_BREAKDOWN_TYPE, DINING_TYPE];
 
 // 全月・全種別の推移データを返す。
 // 戻り値: { months: ['2026-01',...], types: ['預金',...], series: { '預金': [数値,...] } }
@@ -1631,8 +1646,9 @@ function renderDashboard() {
 
   // マスタに存在しない口座名のレコードを検出（データ不整合の可視化）
   const activeNames = new Set(accounts.map(a => a.name));
+  // 外食集計の口座は、無効のまま記録だけ置いてあるものがある（ひとりの外食など）。不整合ではないので出さない
   const orphans = Object.entries(monthBalances)
-    .filter(([name, v]) => !activeNames.has(name) && (v.amount || 0) !== 0)
+    .filter(([name, v]) => !activeNames.has(name) && !isDiningRecordName(name) && (v.amount || 0) !== 0)
     .map(([name, v]) => ({ name, amount: v.amount }));
   const orphanTotal = orphans.reduce((s, o) => s + o.amount, 0);
 
@@ -2445,6 +2461,104 @@ function renderFamilyCard() {
   });
 }
 
+// ===== 家族の外食（期ごとの金額。表示のみ） =====
+// 期は前月22日〜当月21日。年月 "2026-11" は 10/22〜11/21 の利用分。
+let familyDiningChartInstance = null;
+
+function diningPeriodRange(ym) {
+  const [y, m] = ym.split('-').map(Number);
+  const prevMonth = m === 1 ? 12 : m - 1;
+  return `${prevMonth}/22〜${m}/21`;
+}
+
+// 支出の差を言葉で返す（多い＝赤、少ない＝緑）
+function renderSpendCompare(label, cur, base) {
+  const diff = Math.round(cur - base);
+  if (diff === 0) return `<span class="delta delta-flat">${label}と同じ</span>`;
+  const cls = diff > 0 ? 'delta-down' : 'delta-up';
+  return `<span class="delta ${cls}">${label}より ${fmtYen(Math.abs(diff))} ${diff > 0 ? '多い' : '少ない'}</span>`;
+}
+
+function renderFamilyDining() {
+  const box = document.getElementById('familyDiningContent');
+  familyDiningChartInstance?.destroy();
+  familyDiningChartInstance = null;
+
+  const note = `<div class="fc-note">前月22日〜当月21日の、家族で出かけたときの外食（土日祝・年末年始と家族カードの分）です。</div>`;
+
+  // 口座名で絞る。同じ種別の他の口座（ひとり・会食など）は有効でも使わない
+  const acc = accounts.find(a => isDiningAccount(a) && a.name === FAMILY_DINING_ACCOUNT_NAME);
+  const rows = !acc ? [] : Object.keys(allBalances)
+    .filter(ym => /^\d{4}-\d{2}$/.test(ym) && allBalances[ym]?.[acc.name] !== undefined)
+    .sort()
+    .map(ym => ({ ym, amount: allBalances[ym][acc.name].amount || 0 }));
+
+  if (rows.length === 0) {
+    box.innerHTML = `${note}<div class="fc-note">まだ記録がありません。</div>`;
+    return;
+  }
+
+  const latest = rows[rows.length - 1];
+  const prev = rows.length >= 2 ? rows[rows.length - 2] : null;
+  const before = rows.slice(0, -1);
+  const avg = before.length ? before.reduce((s, r) => s + r.amount, 0) / before.length : null;
+  const [ly, lm] = latest.ym.split('-').map(Number);
+
+  const compareLines = [
+    prev ? renderSpendCompare('前の期', latest.amount, prev.amount)
+         : '<span class="delta delta-flat">比べる前の期はまだありません</span>',
+    avg !== null
+      ? renderSpendCompare(`それまでの${before.length}期の平均 ${fmtYen(avg)}`, latest.amount, avg)
+      : ''
+  ].filter(Boolean).map(line => `<div style="margin-top:4px;">${line}</div>`).join('');
+
+  box.innerHTML = `
+    ${note}
+    <div style="font-size:13px; color:var(--text2);">${ly}年${lm}月の期（${diningPeriodRange(latest.ym)}）</div>
+    <div class="metric-value">${fmtYen(latest.amount)}</div>
+    ${compareLines}
+    <div class="chart-container fc-chart" style="margin-top:16px;">
+      <canvas id="familyDiningChart"></canvas>
+    </div>
+  `;
+
+  const lastIndex = rows.length - 1;
+  familyDiningChartInstance = new Chart(document.getElementById('familyDiningChart').getContext('2d'), {
+    type: 'bar',
+    data: {
+      labels: rows.map(r => `${Number(r.ym.slice(5))}月`),
+      datasets: [{
+        label: '家族の外食',
+        data: rows.map(r => r.amount),
+        // 最新の期だけ色を濃くする
+        backgroundColor: rows.map((r, i) => i === lastIndex ? typeColor(0) : 'rgba(79,142,247,0.45)'),
+        borderWidth: 0
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          callbacks: {
+            title: items => { const r = rows[items[0].dataIndex]; return `${r.ym.replace('-', '年')}月の期（${diningPeriodRange(r.ym)}）`; },
+            label: ctx => ` ${fmtYen(ctx.raw)}`
+          }
+        }
+      },
+      scales: {
+        x: { ticks: { color: '#5a6190' }, grid: { display: false } },
+        y: {
+          beginAtZero: true,
+          ticks: { color: '#5a6190', callback: v => fmtYenShort(v) },
+          grid: { color: 'rgba(46,50,80,0.5)' }
+        }
+      }
+    }
+  });
+}
+
 // ===== 固定費の入力（年グリッド） =====
 // 月次入力とは独立したタブ。年を選ぶと 項目 × 12ヶ月 の表が出て、払った月のマスに直接打ち込む。
 // 領収書を見ながら1件ずつ入れる使い方なので、月の切り替えなしで1年分を扱えるようにしている。
@@ -2814,7 +2928,7 @@ function showPage(name, el) {
   if (name === 'input') renderInputForm();
   if (name === 'bulk') renderBulkForm();
   if (name === 'fixed') renderFixedForm();
-  if (name === 'family') renderFamilyCard();
+  if (name === 'family') { renderFamilyDining(); renderFamilyCard(); }
   if (name === 'settings') {
     updateAppKeyDisplay();
     document.getElementById('targetInput').value = targetAmount;
