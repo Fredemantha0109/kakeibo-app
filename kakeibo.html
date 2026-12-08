@@ -1234,6 +1234,8 @@ async function loadAll() {
       const name = p.properties['口座名']?.rich_text?.[0]?.plain_text || '';
       const amount = p.properties['残高']?.number || 0;
       const pageId = p.id;
+      // 外食集計は「家族_外食」の口座だけを使う。それ以外の口座の記録は読み込んだ時点で捨て、画面のどこにも出さない
+      if (isHiddenDiningRecordName(name)) return;
       if (!allBalances[ym]) allBalances[ym] = {};
       allBalances[ym][name] = { amount, pageId };
     });
@@ -1370,8 +1372,9 @@ function familyBreakdownLabel(name) {
 // 画面に出すのは家族カードタブの「家族の外食」（下の口座名1つ）だけ。同じ種別の他の口座は有効でも表示しない。
 const DINING_TYPE = '外食集計';
 function isDiningAccount(acc) { return typeLabel(acc) === DINING_TYPE; }
-function isDiningRecordName(name) { return name.startsWith(`${DINING_TYPE}_`); }
 const FAMILY_DINING_ACCOUNT_NAME = `${DINING_TYPE}_家族_外食`;
+function isDiningRecordName(name) { return name.startsWith(`${DINING_TYPE}_`); }
+function isHiddenDiningRecordName(name) { return isDiningRecordName(name) && name !== FAMILY_DINING_ACCOUNT_NAME; }
 
 // 月次入力・過去一括入力に出さない種別（それぞれ専用タブで扱う）
 function isMonthlyInputAccount(acc) {
@@ -1646,7 +1649,7 @@ function renderDashboard() {
 
   // マスタに存在しない口座名のレコードを検出（データ不整合の可視化）
   const activeNames = new Set(accounts.map(a => a.name));
-  // 外食集計の口座は、無効のまま記録だけ置いてあるものがある（ひとりの外食など）。不整合ではないので出さない
+  // 外食集計の口座は、無効のまま記録だけ置いてあることがある。不整合ではないので出さない
   const orphans = Object.entries(monthBalances)
     .filter(([name, v]) => !activeNames.has(name) && !isDiningRecordName(name) && (v.amount || 0) !== 0)
     .map(([name, v]) => ({ name, amount: v.amount }));
@@ -2471,6 +2474,17 @@ function diningPeriodRange(ym) {
   return `${prevMonth}/22〜${m}/21`;
 }
 
+// 例 "2027-01" → "2027年1月の期（12/22〜1/21）"
+function diningPeriodTitle(ym) {
+  const [y, m] = ym.split('-').map(Number);
+  return `${y}年${m}月の期（${diningPeriodRange(ym)}）`;
+}
+
+function previousYearMonth(ym) {
+  const [y, m] = ym.split('-').map(Number);
+  return m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, '0')}`;
+}
+
 // 支出の差を言葉で返す（多い＝赤、少ない＝緑）
 function renderSpendCompare(label, cur, base) {
   const diff = Math.round(cur - base);
@@ -2486,7 +2500,7 @@ function renderFamilyDining() {
 
   const note = `<div class="fc-note">前月22日〜当月21日の、家族で出かけたときの外食（土日祝・年末年始と家族カードの分）です。</div>`;
 
-  // 口座名で絞る。同じ種別の他の口座（ひとり・会食など）は有効でも使わない
+  // 口座名で絞る。同じ種別の家族_外食以外の口座は有効でも使わない
   const acc = accounts.find(a => isDiningAccount(a) && a.name === FAMILY_DINING_ACCOUNT_NAME);
   const rows = !acc ? [] : Object.keys(allBalances)
     .filter(ym => /^\d{4}-\d{2}$/.test(ym) && allBalances[ym]?.[acc.name] !== undefined)
@@ -2499,14 +2513,15 @@ function renderFamilyDining() {
   }
 
   const latest = rows[rows.length - 1];
-  const prev = rows.length >= 2 ? rows[rows.length - 2] : null;
+  // 前の期は「latest の1つ前の年月」。その年月に記録が無ければ比べない（さらに前の期とは比べない）
+  const prevYm = previousYearMonth(latest.ym);
+  const prev = rows.find(r => r.ym === prevYm) || null;
   const before = rows.slice(0, -1);
   const avg = before.length ? before.reduce((s, r) => s + r.amount, 0) / before.length : null;
-  const [ly, lm] = latest.ym.split('-').map(Number);
 
   const compareLines = [
     prev ? renderSpendCompare('前の期', latest.amount, prev.amount)
-         : '<span class="delta delta-flat">比べる前の期はまだありません</span>',
+         : '<span class="delta delta-flat">前の期の記録はありません</span>',
     avg !== null
       ? renderSpendCompare(`それまでの${before.length}期の平均 ${fmtYen(avg)}`, latest.amount, avg)
       : ''
@@ -2514,7 +2529,7 @@ function renderFamilyDining() {
 
   box.innerHTML = `
     ${note}
-    <div style="font-size:13px; color:var(--text2);">${ly}年${lm}月の期（${diningPeriodRange(latest.ym)}）</div>
+    <div style="font-size:13px; color:var(--text2);">${diningPeriodTitle(latest.ym)}</div>
     <div class="metric-value">${fmtYen(latest.amount)}</div>
     ${compareLines}
     <div class="chart-container fc-chart" style="margin-top:16px;">
@@ -2526,7 +2541,12 @@ function renderFamilyDining() {
   familyDiningChartInstance = new Chart(document.getElementById('familyDiningChart').getContext('2d'), {
     type: 'bar',
     data: {
-      labels: rows.map(r => `${Number(r.ym.slice(5))}月`),
+      // 最初の期と、年が変わった期だけ年を付ける（例 2027/1月）
+      labels: rows.map((r, i) => {
+        const [y, m] = r.ym.split('-').map(Number);
+        const showYear = i === 0 || r.ym.slice(0, 4) !== rows[i - 1].ym.slice(0, 4);
+        return showYear ? `${y}/${m}月` : `${m}月`;
+      }),
       datasets: [{
         label: '家族の外食',
         data: rows.map(r => r.amount),
@@ -2542,7 +2562,7 @@ function renderFamilyDining() {
         legend: { display: false },
         tooltip: {
           callbacks: {
-            title: items => { const r = rows[items[0].dataIndex]; return `${r.ym.replace('-', '年')}月の期（${diningPeriodRange(r.ym)}）`; },
+            title: items => diningPeriodTitle(rows[items[0].dataIndex].ym),
             label: ctx => ` ${fmtYen(ctx.raw)}`
           }
         }
